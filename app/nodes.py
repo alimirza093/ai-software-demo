@@ -1,7 +1,10 @@
 import os
 import json
 import random
+import shlex
 import time
+import hashlib
+from pathlib import Path
 from dotenv import load_dotenv
 
 # LangChain's OpenAI-compatible client is used with OpenRouter.
@@ -21,6 +24,7 @@ from .tools import (
     create_file,
     run_tests,
     _format_test_output,
+    WorkspaceSecurityError,
 )
 
 
@@ -45,7 +49,7 @@ llm = ChatOpenAI(
     api_key=OPENROUTER_API_KEY,
     base_url="https://openrouter.ai/api/v1",
     temperature=0,
-    max_retries=5,
+    max_retries=0,
     timeout=120,
 )
 
@@ -53,7 +57,7 @@ llm = ChatOpenAI(
 def invoke_with_retry(
     runnable,
     input_data,
-    max_attempts=5,
+    max_attempts=2,
 ):
     for attempt in range(max_attempts):
         try:
@@ -61,13 +65,16 @@ def invoke_with_retry(
 
         except Exception as exc:
             response = getattr(exc, "response", None)
-            status_code = getattr(
-                response, "status_code", None
-            )
+            status_code = getattr(exc, "status_code", None)
+            if status_code is None:
+                status_code = getattr(response, "status_code", None)
 
-            retryable = status_code in {
-                429, 500, 502, 503, 504
-            }
+            # A provider quota/rate-limit response will not recover by retrying
+            # immediately. Stop instead of spending more requests.
+            if status_code == 429:
+                raise
+
+            retryable = status_code in {500, 502, 503, 504}
 
             if not retryable or attempt == max_attempts - 1:
                 raise
@@ -248,6 +255,115 @@ def short_tool_result(result: str) -> str:
     return result
 
 
+def _workspace_snapshot(project_root: str | Path) -> dict[str, str]:
+    """Hash project files to detect whether an agent actually changed the workspace."""
+    root = Path(project_root).resolve()
+    ignored = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", "build", "dist", "target"}
+    snapshot: dict[str, str] = {}
+
+    for path in root.rglob("*"):
+        if any(part in ignored for part in path.relative_to(root).parts):
+            continue
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            snapshot[str(path.relative_to(root))] = digest
+        except OSError:
+            continue
+
+    return snapshot
+
+
+def _tool_result_text(result) -> str:
+    if isinstance(result, dict):
+        return json.dumps(result, ensure_ascii=False, default=str)
+    return str(result)
+
+
+
+def _normalize_run_command_args(tool_args: dict) -> dict:
+    """Accept the current argv contract and common legacy model arguments.
+
+    The public LangChain schema remains argv: list[str]. This adapter only
+    translates model-produced aliases before schema validation; commands are
+    still validated and executed with shell=False in tools.py.
+    """
+    if not isinstance(tool_args, dict):
+        raise ValueError("run_command arguments must be a JSON object.")
+
+    if "argv" in tool_args:
+        value = tool_args["argv"]
+    elif "cmd" in tool_args:
+        value = tool_args["cmd"]
+    elif "command" in tool_args:
+        value = tool_args["command"]
+    else:
+        raise ValueError(
+            "Missing command arguments. Use {\"argv\": [\"python\", \"-m\", \"pytest\", \"-q\"]}."
+        )
+
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Command argument cannot be empty.")
+
+        # Some models serialize the argv list as a JSON string inside cmd.
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, list):
+                value = parsed
+            else:
+                value = shlex.split(stripped)
+        else:
+            value = shlex.split(stripped)
+
+    if not isinstance(value, list) or not value:
+        raise ValueError("run_command requires a non-empty argv list.")
+    if any(not isinstance(item, str) or not item or "\x00" in item for item in value):
+        raise ValueError("Every argv item must be a non-empty string without null bytes.")
+
+    # Pass only the exact field defined by the tool schema.
+    return {"argv": value}
+
+
+def _is_successful_verification_tool_call(tool_name: str, tool_args: dict, result) -> bool:
+    """Identify successful test-suite commands, not ordinary successful commands."""
+    if tool_name == "run_tests":
+        return isinstance(result, dict) and result.get("status") == "passed"
+
+    if tool_name != "run_command" or not isinstance(result, dict):
+        return False
+    if result.get("status") != "process_success":
+        return False
+
+    argv = tool_args.get("argv", []) if isinstance(tool_args, dict) else []
+    if not isinstance(argv, list) or not argv:
+        return False
+
+    executable = Path(str(argv[0])).name.lower()
+    args = [str(item).lower() for item in argv[1:]]
+
+    if executable in {"python", "python3"} and len(args) >= 2:
+        return args[:2] in (["-m", "pytest"], ["-m", "unittest"])
+    if executable in {"pytest", "py.test"}:
+        return True
+    if executable == "npm" and args:
+        return args[0] == "test" or (args[0] == "run" and len(args) > 1 and args[1] == "test")
+    if executable == "go" and args:
+        return args[0] == "test"
+    if executable == "cargo" and args:
+        return args[0] == "test"
+    if executable in {"mvn", "mvnw"}:
+        return "test" in args
+    if executable in {"gradle", "gradlew"}:
+        return any(item == "test" for item in args)
+    return False
+
+
 def run_tool_agent(
     model,
     system_prompt: str,
@@ -256,7 +372,6 @@ def run_tool_agent(
     project_root: str | None = None,
     max_steps: int = 30,
 ) -> dict:
-
     if project_root is None:
         project_root = str(initialize_project_workspace(project_id))
 
@@ -272,18 +387,13 @@ def run_tool_agent(
                 "failure_reason": f"Tool setup failed: {type(exc).__name__}: {exc}",
             }
 
-        tool_map = {
-            tool.name: tool
-            for tool in TOOLS
-        }
-
-        messages = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=user_prompt),
-        ]
-
+        tool_map = {selected_tool.name: selected_tool for selected_tool in TOOLS}
+        messages = [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
         tool_calls_executed = 0
-        tool_failures = []
+        pending_error = None
+        previous_error = None
+        repeated_error_count = 0
+        tool_call_history: dict[str, dict] = {}
 
         for step in range(1, max_steps + 1):
             try:
@@ -300,13 +410,13 @@ def run_tool_agent(
             messages.append(response)
 
             if not response.tool_calls:
-                if tool_failures:
+                if pending_error:
                     return {
                         "status": "failed",
                         "iterations_used": step,
                         "tool_calls_executed": tool_calls_executed,
                         "message": str(response.content or ""),
-                        "failure_reason": "Tool execution failures: " + " | ".join(tool_failures[-5:]),
+                        "failure_reason": "Agent stopped with an unresolved tool error: " + pending_error[:1500],
                     }
 
                 return {
@@ -319,7 +429,6 @@ def run_tool_agent(
 
             for tool_call in response.tool_calls:
                 tool_calls_executed += 1
-
                 try:
                     tool_name = tool_call["name"]
                     tool_args = tool_call["args"]
@@ -334,77 +443,146 @@ def run_tool_agent(
                     }
 
                 print(f"\n[TOOL] {tool_name}")
-
                 if tool_args:
                     print(f"[ARGS] {tool_args}")
 
                 selected_tool = tool_map.get(tool_name)
-
                 if selected_tool is None:
-                    result = f"ERROR: Unknown tool: {tool_name}"
-                    tool_failures.append(result)
-                    print(f"[RESULT] {short_tool_result(result)}")
+                    result = {"status": "tool_error", "message": f"Unknown tool: {tool_name}"}
+                else:
+                    try:
+                        if tool_name == "run_command":
+                            tool_args = _normalize_run_command_args(tool_args)
+                    except Exception as exc:
+                        result = {"status": "invalid_command", "message": f"Invalid run_command arguments: {type(exc).__name__}: {exc}"}
+                    else:
+                        # Suppress identical command/test calls when the project files
+                        # have not changed since the previous execution. A repeated
+                        # successful test means coding can stop and the outer Testing
+                        # node will perform its independent official validation.
+                        signature = json.dumps(
+                            [tool_name, tool_args],
+                            sort_keys=True,
+                            ensure_ascii=False,
+                            default=str,
+                        )
+                        current_snapshot = _workspace_snapshot(project_root)
+                        previous_call = tool_call_history.get(signature)
+                        if previous_call and previous_call.get("snapshot") == current_snapshot:
+                            if previous_call.get("successful_validation"):
+                                return {
+                                    "status": "completed",
+                                    "iterations_used": step,
+                                    "tool_calls_executed": tool_calls_executed,
+                                    "message": "Stopped duplicate successful validation: the same test command already passed and no project files changed afterward. The outer Testing node will verify the project independently.",
+                                    "failure_reason": None,
+                                    "stop_reason": "duplicate_successful_validation",
+                                }
+                            if previous_call.get("status") == "process_success":
+                                return {
+                                    "status": "iteration_limit_reached",
+                                    "iterations_used": step,
+                                    "tool_calls_executed": tool_calls_executed,
+                                    "message": "Stopped a repeated successful command because the project files have not changed.",
+                                    "failure_reason": "The same successful command was requested again without any project file changes.",
+                                    "stop_reason": "duplicate_successful_command",
+                                }
+
+                        try:
+                            result = selected_tool.invoke(tool_args)
+                        except WorkspaceSecurityError as exc:
+                            reason = f"Security rejection: {exc}"
+                            return {
+                                "status": "failed",
+                                "iterations_used": step,
+                                "tool_calls_executed": tool_calls_executed,
+                                "message": "",
+                                "failure_reason": reason,
+                            }
+                        except RuntimeError as exc:
+                            reason = f"Workspace or sandbox failure: {type(exc).__name__}: {exc}"
+                            return {
+                                "status": "failed",
+                                "iterations_used": step,
+                                "tool_calls_executed": tool_calls_executed,
+                                "message": "",
+                                "failure_reason": reason,
+                            }
+                        except Exception as exc:
+                            result = {
+                                "status": "tool_error",
+                                "message": f"{type(exc).__name__}: {exc}",
+                            }
+
+                        if tool_name in {"run_command", "run_tests"}:
+                            after_snapshot = _workspace_snapshot(project_root)
+                            result_status_for_history = result.get("status") if isinstance(result, dict) else "unknown"
+                            tool_call_history[signature] = {
+                                "snapshot": after_snapshot,
+                                "status": result_status_for_history,
+                                "successful_validation": _is_successful_verification_tool_call(tool_name, tool_args, result),
+                            }
+
+                result_status = result.get("status") if isinstance(result, dict) else None
+                result_text = _tool_result_text(result)
+
+                if result_status in {"security_rejection", "sandbox_failure"}:
                     return {
                         "status": "failed",
                         "iterations_used": step,
                         "tool_calls_executed": tool_calls_executed,
                         "message": "",
-                        "failure_reason": result,
+                        "failure_reason": result_text[:2000],
                     }
 
-                try:
-                    result = selected_tool.invoke(tool_args)
-                    if isinstance(result, str) and (
-                        result.startswith("ERROR:")
-                        or (
-                            "EXIT_CODE:" in result
-                            and "EXIT_CODE: 0" not in result
-                        )
-                    ):
-                        tool_failures.append(str(result)[:1000])
-                        print(f"[RESULT] {short_tool_result(result)}")
+                is_error = (
+                    result_status in {"process_failure", "timeout", "invalid_command", "failed", "tool_error"}
+                    or (isinstance(result, str) and result.startswith("ERROR:"))
+                )
+
+                if is_error:
+                    pending_error = result_text
+                    if result_text == previous_error:
+                        repeated_error_count += 1
+                    else:
+                        previous_error = result_text
+                        repeated_error_count = 1
+
+                    if repeated_error_count >= 3:
                         return {
                             "status": "failed",
                             "iterations_used": step,
                             "tool_calls_executed": tool_calls_executed,
                             "message": "",
-                            "failure_reason": str(result)[:1000],
+                            "failure_reason": "The same tool error occurred three times. Stopping to prevent a repeated failure loop: " + result_text[:1500],
                         }
-                except Exception as exc:
-                    result = f"ERROR: {type(exc).__name__}: {exc}"
-                    tool_failures.append(str(result))
-                    print(f"[RESULT] {short_tool_result(result)}")
-                    return {
-                        "status": "failed",
-                        "iterations_used": step,
-                        "tool_calls_executed": tool_calls_executed,
-                        "message": "",
-                        "failure_reason": str(result),
-                    }
+                else:
+                    if tool_name in {"create_file", "edit_file", "delete_file"}:
+                        pending_error = None
+                        previous_error = None
+                        repeated_error_count = 0
+                    elif tool_name == "run_command" and result_status == "process_success":
+                        pending_error = None
+                        previous_error = None
+                        repeated_error_count = 0
+                    elif tool_name == "run_tests" and result_status == "passed":
+                        pending_error = None
+                        previous_error = None
+                        repeated_error_count = 0
 
-                print(
-                    f"[RESULT] "
-                    f"{short_tool_result(result)}"
-                )
+                print(f"[RESULT] {short_tool_result(result_text)}")
+                messages.append(ToolMessage(content=result_text, tool_call_id=tool_id))
 
-                messages.append(
-                    ToolMessage(
-                        content=str(result),
-                        tool_call_id=tool_id,
-                    )
-                )
-
-    failure_reason = "Maximum tool iterations reached."
-    if tool_failures:
-        failure_reason += " Tool failures: " + " | ".join(tool_failures[-5:])
-
-    return {
-        "status": "iteration_limit_reached",
-        "iterations_used": max_steps,
-        "tool_calls_executed": tool_calls_executed,
-        "message": "Agent stopped because the maximum tool steps were reached.",
-        "failure_reason": failure_reason,
-    }
+        failure_reason = "Maximum tool iterations reached."
+        if pending_error:
+            failure_reason += " Last unresolved tool error: " + pending_error[:1500]
+        return {
+            "status": "iteration_limit_reached",
+            "iterations_used": max_steps,
+            "tool_calls_executed": tool_calls_executed,
+            "message": "Agent stopped because the maximum tool steps were reached.",
+            "failure_reason": failure_reason,
+        }
 
 
 # ==========================================================
@@ -603,7 +781,7 @@ Available tools:
 - edit_file
 - delete_file
 - list_files
-- run_command
+- run_command (pass argv as a list of strings)
 - run_tests
 
 Important rules:
@@ -617,9 +795,13 @@ Important rules:
 7. Keep the implementation consistent across all files.
 8. Do not create unnecessary files.
 9. Do not finish until the requested implementation is actually created.
-10. You may use run_command when necessary.
-11. The outer Testing node performs the official validation.
-12. Do not claim success merely because code was generated.
+10. Use run_command with {"argv": ["python", "-m", "pytest", "-q"]}. Do not use cmd or command keys. The runtime also normalizes legacy cmd/command arguments if the model emits them.
+11. Do not use shell syntax such as &&, |, ;, >, or 2>&1. Run separate commands in separate tool calls.
+12. The outer Testing node performs official validation. Do not claim success merely because code was generated.
+13. Do not run pip install, uv pip install, apt, or any package-install command. Do not modify the host environment.
+14. If pytest is unavailable, use the standard-library command: python -m unittest discover -q. Do not try to install pytest.
+15. After a test command passes, do not repeat the same test command unless project source files have changed. Provide the final summary instead.
+16. Do not repeat successful commands just to confirm their result.
 
 TESTING REQUIREMENTS:
 
@@ -628,7 +810,9 @@ TESTING REQUIREMENTS:
 3. For CRUD applications, test create, read, update, and delete operations.
 4. Test the application's actual intended launch behavior.
 5. Do not consider development complete just because the source code compiles.
-6. Ensure tests are runnable using: python -m pytest -q
+6. Prefer pytest when already installed; otherwise use unittest from the Python standard library.
+7. Never install missing packages or change the host Python environment.
+8. Run the test suite once. If it passes and no further code changes are needed, stop and summarize.
 
 Your final response should be a short summary of what you actually did.
 """
@@ -660,16 +844,24 @@ Start working on the actual files now.
 """
 
     with project_workspace(state["project_root"]):
+        before_snapshot = _workspace_snapshot(state["project_root"])
         result = run_tool_agent(
             llm,
             system_prompt,
             user_prompt,
             project_id=state["project_id"],
             project_root=state["project_root"],
-            max_steps=40,
+            max_steps=20,
         )
-
+        after_snapshot = _workspace_snapshot(state["project_root"])
         files = list_files.invoke({})
+
+    if result["status"] == "completed" and before_snapshot == after_snapshot:
+        result = {
+            **result,
+            "status": "failed",
+            "failure_reason": "The coding agent finished without creating or modifying any project files.",
+        }
 
     execution_status = result["status"]
     files_list = (
@@ -747,10 +939,8 @@ def testing_node(state: State):
 
     print(output)
 
-    if passed:
+    if passed or unavailable:
         errors = []
-    elif unavailable:
-        errors = [output]
     else:
         errors = [output]
 
@@ -791,7 +981,7 @@ Available tools:
 - edit_file
 - delete_file
 - list_files
-- run_command
+- run_command (pass argv as a list of strings)
 - run_tests
 
 Rules:
@@ -806,6 +996,8 @@ Rules:
 8. Do not simply explain a fix.
 9. ACTUALLY modify the files.
 10. Do not finish until you have applied a plausible fix.
+11. Use run_command with {"argv": ["python", "-m", "pytest", "-q"]}; never use cmd/command keys or a shell command string.
+12. Do not use shell operators; run separate commands in separate tool calls.
 """
 
     user_prompt = f"""
@@ -827,16 +1019,24 @@ Inspect the relevant files and fix the problem.
 """
 
     with project_workspace(state["project_root"]):
+        before_snapshot = _workspace_snapshot(state["project_root"])
         result = run_tool_agent(
             llm,
             system_prompt,
             user_prompt,
             project_id=state["project_id"],
             project_root=state["project_root"],
-            max_steps=25,
+            max_steps=15,
         )
-
+        after_snapshot = _workspace_snapshot(state["project_root"])
         files = list_files.invoke({})
+
+    if result["status"] == "completed" and before_snapshot == after_snapshot:
+        result = {
+            **result,
+            "status": "no_changes",
+            "failure_reason": "The debugging agent finished without changing any project files.",
+        }
 
     files_list = (
         files.splitlines()

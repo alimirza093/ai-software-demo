@@ -1,0 +1,862 @@
+import os
+import json
+import random
+import time
+from dotenv import load_dotenv
+
+# LangChain's OpenAI-compatible client is used with OpenRouter.
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import (
+    SystemMessage,
+    HumanMessage,
+    ToolMessage,
+)
+
+from .state import State
+from .tools import (
+    TOOLS,
+    initialize_project_workspace,
+    project_workspace,
+    list_files,
+    create_file,
+    run_tests,
+    _format_test_output,
+)
+
+
+load_dotenv()
+
+DEFAULT_OPENROUTER_MODEL = "recursive/flint-v1.1:free"
+OPENROUTER_MODEL = (
+    os.getenv("OPENROUTER_MODEL")
+    or DEFAULT_OPENROUTER_MODEL
+).strip()
+OPENROUTER_API_KEY = (
+    os.getenv("OPENROUTER_API_KEY") or ""
+).strip()
+
+if not OPENROUTER_API_KEY:
+    raise RuntimeError(
+        "Missing required environment variable: OPENROUTER_API_KEY"
+    )
+
+llm = ChatOpenAI(
+    model=OPENROUTER_MODEL,
+    api_key=OPENROUTER_API_KEY,
+    base_url="https://openrouter.ai/api/v1",
+    temperature=0,
+    max_retries=5,
+    timeout=120,
+)
+
+
+def invoke_with_retry(
+    runnable,
+    input_data,
+    max_attempts=5,
+):
+    for attempt in range(max_attempts):
+        try:
+            return runnable.invoke(input_data)
+
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            status_code = getattr(
+                response, "status_code", None
+            )
+
+            retryable = status_code in {
+                429, 500, 502, 503, 504
+            }
+
+            if not retryable or attempt == max_attempts - 1:
+                raise
+
+            delay = min(2 ** attempt, 8)
+            delay += random.uniform(0, 0.5)
+
+            print(
+                f"[LLM] API error {status_code}. "
+                f"Retrying in {delay:.1f}s..."
+            )
+
+            time.sleep(delay)
+
+def parse_json_response(content: str) -> dict:
+    """Parse a JSON object returned by the LLM."""
+
+    if not isinstance(content, str):
+        raise ValueError("LLM response is not text.")
+
+    content = content.strip()
+
+    if content.startswith("```"):
+        lines = content.splitlines()
+        if lines:
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        content = "\n".join(lines).strip()
+
+    if not content.startswith("{") or not content.endswith("}"):
+        start = content.find("{")
+        end = content.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise ValueError("No JSON object found in LLM response.")
+        content = content[start:end + 1]
+
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Malformed JSON in LLM response: line {exc.lineno}, column {exc.colno}: {exc.msg}"
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise ValueError("LLM response must be a JSON object.")
+
+    return data
+
+
+def _require_string_list(data: dict, field: str) -> None:
+    value = data.get(field)
+    if not isinstance(value, list):
+        raise ValueError(f"Planner field '{field}' must be a JSON array of strings.")
+    if any(not isinstance(item, str) or not item.strip() for item in value):
+        raise ValueError(f"Planner field '{field}' must contain only non-empty strings.")
+
+
+def validate_planner_response(data: dict) -> dict:
+    required_strings = ("project_type", "description")
+    for field in required_strings:
+        value = data.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Planner field '{field}' must be a non-empty string.")
+
+    for field in ("features", "files", "technology", "steps"):
+        _require_string_list(data, field)
+
+    database_required = data.get("database_required")
+    if type(database_required) is not bool:
+        raise ValueError("Planner field 'database_required' must be a JSON boolean.")
+
+    return data
+
+
+def validate_database_response(data: dict) -> dict:
+    database = data.get("database")
+    if not isinstance(database, str) or not database.strip():
+        raise ValueError("Database field 'database' must be a non-empty string.")
+
+    tables = data.get("tables")
+    if not isinstance(tables, list):
+        raise ValueError("Database field 'tables' must be a JSON array.")
+
+    for table_index, table in enumerate(tables):
+        if not isinstance(table, dict):
+            raise ValueError(f"Database table at index {table_index} must be an object.")
+
+        table_name = table.get("name")
+        if not isinstance(table_name, str) or not table_name.strip():
+            raise ValueError(
+                f"Database table at index {table_index} must have a non-empty string 'name'."
+            )
+
+        columns = table.get("columns")
+        if not isinstance(columns, list):
+            raise ValueError(
+                f"Database table '{table_name}' must have a 'columns' JSON array."
+            )
+
+        for column_index, column in enumerate(columns):
+            if not isinstance(column, dict):
+                raise ValueError(
+                    f"Column at index {column_index} in table '{table_name}' must be an object."
+                )
+
+            for field in ("name", "type"):
+                value = column.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(
+                        f"Column at index {column_index} in table '{table_name}' "
+                        f"must have a non-empty string '{field}'."
+                    )
+
+            for field in ("primary_key", "nullable"):
+                value = column.get(field)
+                if type(value) is not bool:
+                    raise ValueError(
+                        f"Column '{column.get('name')}' in table '{table_name}' "
+                        f"must have a JSON boolean '{field}'."
+                    )
+
+    relationships = data.get("relationships")
+    if not isinstance(relationships, list):
+        raise ValueError("Database field 'relationships' must be a JSON array.")
+    if any(not isinstance(relationship, dict) for relationship in relationships):
+        raise ValueError("Database field 'relationships' must contain only objects.")
+
+    return data
+
+
+def invoke_json_with_validation(
+    runnable,
+    input_data,
+    validator,
+    max_attempts=3,
+):
+    messages = list(input_data)
+
+    last_error = None
+    for attempt in range(max_attempts):
+        try:
+            response = invoke_with_retry(runnable, messages)
+            data = parse_json_response(response.content)
+            return validator(data)
+        except (ValueError, json.JSONDecodeError) as exc:
+            last_error = exc
+            print(
+                f"[LLM] Invalid structured response "
+                f"({attempt + 1}/{max_attempts}): {exc}"
+            )
+            messages.append(
+                HumanMessage(
+                    content=(
+                        "The previous response was invalid. "
+                        f"Validation error: {exc}. "
+                        "Return only a corrected valid JSON object matching the required structure."
+                    )
+                )
+            )
+
+    raise ValueError(
+        f"LLM returned invalid JSON after {max_attempts} attempts: {last_error}"
+    )
+
+
+def short_tool_result(result: str) -> str:
+    """
+    Keep terminal output readable.
+    The complete result still goes back to the LLM.
+    """
+
+    result = str(result).strip()
+
+    if len(result) > 300:
+        return result[:300] + "..."
+
+    return result
+
+
+def run_tool_agent(
+    model,
+    system_prompt: str,
+    user_prompt: str,
+    project_id: str,
+    project_root: str | None = None,
+    max_steps: int = 30,
+) -> dict:
+
+    if project_root is None:
+        project_root = str(initialize_project_workspace(project_id))
+
+    with project_workspace(project_root):
+        try:
+            agent = model.bind_tools(TOOLS)
+        except Exception as exc:
+            return {
+                "status": "failed",
+                "iterations_used": 0,
+                "tool_calls_executed": 0,
+                "message": "",
+                "failure_reason": f"Tool setup failed: {type(exc).__name__}: {exc}",
+            }
+
+        tool_map = {
+            tool.name: tool
+            for tool in TOOLS
+        }
+
+        messages = [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=user_prompt),
+        ]
+
+        tool_calls_executed = 0
+        tool_failures = []
+
+        for step in range(1, max_steps + 1):
+            try:
+                response = invoke_with_retry(agent, messages)
+            except Exception as exc:
+                return {
+                    "status": "failed",
+                    "iterations_used": step,
+                    "tool_calls_executed": tool_calls_executed,
+                    "message": "",
+                    "failure_reason": f"LLM invocation failed: {type(exc).__name__}: {exc}",
+                }
+
+            messages.append(response)
+
+            if not response.tool_calls:
+                if tool_failures:
+                    return {
+                        "status": "failed",
+                        "iterations_used": step,
+                        "tool_calls_executed": tool_calls_executed,
+                        "message": str(response.content or ""),
+                        "failure_reason": "Tool execution failures: " + " | ".join(tool_failures[-5:]),
+                    }
+
+                return {
+                    "status": "completed",
+                    "iterations_used": step,
+                    "tool_calls_executed": tool_calls_executed,
+                    "message": str(response.content or ""),
+                    "failure_reason": None,
+                }
+
+            for tool_call in response.tool_calls:
+                tool_calls_executed += 1
+
+                try:
+                    tool_name = tool_call["name"]
+                    tool_args = tool_call["args"]
+                    tool_id = tool_call["id"]
+                except (KeyError, TypeError) as exc:
+                    return {
+                        "status": "failed",
+                        "iterations_used": step,
+                        "tool_calls_executed": tool_calls_executed,
+                        "message": "",
+                        "failure_reason": f"Malformed tool call: {type(exc).__name__}: {exc}",
+                    }
+
+                print(f"\n[TOOL] {tool_name}")
+
+                if tool_args:
+                    print(f"[ARGS] {tool_args}")
+
+                selected_tool = tool_map.get(tool_name)
+
+                if selected_tool is None:
+                    result = f"ERROR: Unknown tool: {tool_name}"
+                    tool_failures.append(result)
+                    print(f"[RESULT] {short_tool_result(result)}")
+                    return {
+                        "status": "failed",
+                        "iterations_used": step,
+                        "tool_calls_executed": tool_calls_executed,
+                        "message": "",
+                        "failure_reason": result,
+                    }
+
+                try:
+                    result = selected_tool.invoke(tool_args)
+                    if isinstance(result, str) and (
+                        result.startswith("ERROR:")
+                        or (
+                            "EXIT_CODE:" in result
+                            and "EXIT_CODE: 0" not in result
+                        )
+                    ):
+                        tool_failures.append(str(result)[:1000])
+                        print(f"[RESULT] {short_tool_result(result)}")
+                        return {
+                            "status": "failed",
+                            "iterations_used": step,
+                            "tool_calls_executed": tool_calls_executed,
+                            "message": "",
+                            "failure_reason": str(result)[:1000],
+                        }
+                except Exception as exc:
+                    result = f"ERROR: {type(exc).__name__}: {exc}"
+                    tool_failures.append(str(result))
+                    print(f"[RESULT] {short_tool_result(result)}")
+                    return {
+                        "status": "failed",
+                        "iterations_used": step,
+                        "tool_calls_executed": tool_calls_executed,
+                        "message": "",
+                        "failure_reason": str(result),
+                    }
+
+                print(
+                    f"[RESULT] "
+                    f"{short_tool_result(result)}"
+                )
+
+                messages.append(
+                    ToolMessage(
+                        content=str(result),
+                        tool_call_id=tool_id,
+                    )
+                )
+
+    failure_reason = "Maximum tool iterations reached."
+    if tool_failures:
+        failure_reason += " Tool failures: " + " | ".join(tool_failures[-5:])
+
+    return {
+        "status": "iteration_limit_reached",
+        "iterations_used": max_steps,
+        "tool_calls_executed": tool_calls_executed,
+        "message": "Agent stopped because the maximum tool steps were reached.",
+        "failure_reason": failure_reason,
+    }
+
+
+# ==========================================================
+# PLANNER
+# ==========================================================
+
+def planner_node(state: State):
+
+    print("\n" + "=" * 60)
+    print("[PLANNER] Analyzing requirement...")
+    print("=" * 60)
+
+    prompt = f"""
+You are the Planner Agent of an autonomous software engineer.
+
+User requirement:
+{state["requirement"]}
+
+Analyze the requirement and create a practical development plan.
+
+You MUST return ONLY valid JSON.
+
+Use exactly this structure:
+
+{{
+    "project_type": "string",
+    "description": "string",
+    "features": ["string"],
+    "files": ["string"],
+    "database_required": true,
+    "technology": ["string"],
+    "steps": ["string"]
+}}
+
+Rules:
+
+- database_required must be true only when persistent database storage
+  is actually required.
+- Do not invent unnecessary technologies.
+- Keep the plan realistic.
+- Files should be actual project files.
+- Do not write markdown.
+- Do not include anything outside the JSON object.
+"""
+
+    plan = invoke_json_with_validation(
+        llm,
+        [
+            SystemMessage(
+                content=(
+                    "You are a precise software "
+                    "architecture planner."
+                )
+            ),
+            HumanMessage(
+                content=prompt
+            ),
+        ],
+        validate_planner_response,
+    )
+
+    database_required = plan["database_required"]
+
+    print(
+        f"[PLANNER] Project type: "
+        f"{plan.get('project_type', 'Unknown')}"
+    )
+
+    print(
+        f"[PLANNER] Database required: "
+        f"{database_required}"
+    )
+
+    print(
+        "[PLANNER] Plan created successfully."
+    )
+
+    return {
+        "plan": plan,
+        "database_required": database_required,
+        "status": "planned",
+    }
+
+
+# ==========================================================
+# DATABASE
+# ==========================================================
+
+def database_node(state: State):
+
+    print("\n" + "=" * 60)
+    print("[DATABASE AGENT] Designing database...")
+    print("=" * 60)
+
+    prompt = f"""
+You are the Database Agent of an autonomous software engineer.
+
+Requirement:
+{state["requirement"]}
+
+Software plan:
+{json.dumps(state["plan"], indent=2)}
+
+Design only the database schema required by this project.
+
+Return ONLY valid JSON
+
+Use this structure:
+
+{{
+    "database": "postgresql",
+    "tables": [
+        {{
+            "name": "table_name",
+            "columns": [
+                {{
+                    "name": "id",
+                    "type": "integer",
+                    "primary_key": true,
+                    "nullable": false
+                }}
+            ]
+        }}
+    ],
+    "relationships": []
+}}
+
+Rules:
+
+- Keep the schema minimal.
+- Do not add unnecessary tables.
+- Use PostgreSQL-compatible types.
+- relationships must describe foreign-key relationships.
+- Do not include markdown.
+"""
+
+    schema = invoke_json_with_validation(
+        llm,
+        [
+            SystemMessage(
+                content=(
+                    "You are a careful database "
+                    "architect."
+                )
+            ),
+            HumanMessage(
+                content=prompt
+            ),
+        ],
+        validate_database_response,
+    )
+
+    # Persist the schema using a normal deterministic tool.
+    with project_workspace(state["project_root"]):
+        result = create_file.invoke(
+            {
+                "path": "database/schema.json",
+                "content": json.dumps(
+                    schema,
+                    indent=2
+                ),
+            }
+        )
+
+    print(
+        f"[DATABASE AGENT] {result}"
+    )
+
+    return {
+        "database_schema": schema,
+        "status": "database_ready",
+    }
+
+
+# ==========================================================
+# CODING AGENT
+# ==========================================================
+
+def coding_node(state: State):
+
+    print("\n" + "=" * 60)
+    print("[CODING AGENT] Starting autonomous development...")
+    print("=" * 60)
+
+    system_prompt = """
+You are the Coding Agent of an autonomous software engineer.
+
+You are responsible for actually creating and modifying
+the project inside the workspace.
+
+You have real tools. USE THEM.
+
+Available tools:
+- create_file
+- read_file
+- edit_file
+- delete_file
+- list_files
+- run_command
+- run_tests
+
+Important rules:
+
+1. Before creating or modifying files, call list_files to inspect the existing project structure.
+2. Read an existing file with read_file before deciding whether it needs changes.
+3. Use create_file only for genuinely new files.
+4. Use edit_file for existing files that need changes.
+5. If create_file returns FILE_ALREADY_EXISTS, preserve the file, read it, and continue with edit_file or leave it unchanged.
+6. Never recreate or delete an existing file merely because it already exists.
+7. Keep the implementation consistent across all files.
+8. Do not create unnecessary files.
+9. Do not finish until the requested implementation is actually created.
+10. You may use run_command when necessary.
+11. The outer Testing node performs the official validation.
+12. Do not claim success merely because code was generated.
+
+TESTING REQUIREMENTS:
+
+1. For every Python project, create functional test files named test_*.py.
+2. Test the core features and important edge cases.
+3. For CRUD applications, test create, read, update, and delete operations.
+4. Test the application's actual intended launch behavior.
+5. Do not consider development complete just because the source code compiles.
+6. Ensure tests are runnable using: python -m pytest -q
+
+Your final response should be a short summary of what you actually did.
+"""
+
+    with project_workspace(state["project_root"]):
+        existing_files = list_files.invoke({})
+
+    user_prompt = f"""
+Build this software project.
+
+EXISTING PROJECT FILES:
+{existing_files}
+
+Inspect existing files before creating or editing any files.
+
+USER REQUIREMENT:
+{state["requirement"]}
+
+PLAN:
+{json.dumps(state["plan"], indent=2)}
+
+DATABASE REQUIRED:
+{state["database_required"]}
+
+DATABASE SCHEMA:
+{json.dumps(state["database_schema"], indent=2)}
+
+Start working on the actual files now.
+"""
+
+    with project_workspace(state["project_root"]):
+        result = run_tool_agent(
+            llm,
+            system_prompt,
+            user_prompt,
+            project_id=state["project_id"],
+            project_root=state["project_root"],
+            max_steps=40,
+        )
+
+        files = list_files.invoke({})
+
+    execution_status = result["status"]
+    files_list = (
+        files.splitlines()
+        if files != "Workspace is empty."
+        else []
+    )
+
+    if execution_status == "completed":
+        print("\n[CODING AGENT] Development completed.")
+        status = "coded"
+        testing_output = ""
+        errors = []
+    elif execution_status == "iteration_limit_reached":
+        print("\n[CODING AGENT] Development incomplete: iteration limit reached.")
+        status = "coding_incomplete"
+        testing_output = result["failure_reason"]
+        errors = [result["failure_reason"]]
+    else:
+        print("\n[CODING AGENT] Development failed.")
+        status = "coding_failed"
+        testing_output = result["failure_reason"]
+        errors = [result["failure_reason"]]
+
+    print("\n[FILES]")
+    print(files)
+
+    return {
+        "files": files_list,
+        "coding_execution": result,
+        "testing_output": testing_output,
+        "testing_passed": False,
+        "errors": errors,
+        "status": status,
+    }
+
+# ==========================================================
+# TESTING
+# ==========================================================
+
+def testing_node(state: State):
+
+    print("\n" + "=" * 60)
+    print("[TESTING] Detecting project and running validation...")
+    print("=" * 60)
+
+    with project_workspace(state["project_root"]):
+        testing_result = run_tests.invoke({})
+
+    if not isinstance(testing_result, dict):
+        testing_result = {
+            "status": "failed",
+            "adapter": "Unknown",
+            "exit_code": None,
+            "stdout": "",
+            "stderr": str(testing_result),
+            "message": "Testing returned an invalid result format.",
+            "duration": 0.0,
+        }
+
+    status = testing_result.get("status")
+    passed = status == "passed"
+    unavailable = status == "not_available"
+
+    output = _format_test_output(testing_result)
+
+    print("\n[TESTING RESULT]")
+
+    if passed:
+        print("PASSED")
+    elif unavailable:
+        print("NOT AVAILABLE")
+    else:
+        print("FAILED")
+
+    print(output)
+
+    if passed:
+        errors = []
+    elif unavailable:
+        errors = [output]
+    else:
+        errors = [output]
+
+    return {
+        "testing_output": output,
+        "testing_passed": passed,
+        "testing_result": testing_result,
+        "errors": errors,
+        "status": "tested",
+    }
+
+
+# ==========================================================
+# DEBUGGING AGENT
+# ==========================================================
+
+def debugging_node(state: State):
+
+    print("\n" + "=" * 60)
+    print(
+        "[DEBUGGING AGENT] Starting autonomous debugging..."
+    )
+    print("=" * 60)
+
+    attempt = (
+        state.get("debug_attempts", 0)
+        + 1
+    )
+
+    system_prompt = """
+You are the Debugging Agent of an autonomous software engineer.
+
+Your job is to fix the actual project using the available tools.
+
+Available tools:
+- create_file
+- read_file
+- edit_file
+- delete_file
+- list_files
+- run_command
+- run_tests
+
+Rules:
+
+1. Read the relevant files before modifying them.
+2. Analyze the actual testing error.
+3. Find the root cause.
+4. Apply the smallest correct fix.
+5. Do not rewrite the whole project unnecessarily.
+6. Verify that your edits are internally consistent.
+7. The outer Testing node will run the official test again.
+8. Do not simply explain a fix.
+9. ACTUALLY modify the files.
+10. Do not finish until you have applied a plausible fix.
+"""
+
+    user_prompt = f"""
+This project failed testing.
+
+Requirement:
+{state["requirement"]}
+
+Testing output:
+{state["testing_output"]}
+
+Previous debug attempts:
+{state.get("debug_attempts", 0)}
+
+Project files:
+{json.dumps(state.get("files", []), indent=2)}
+
+Inspect the relevant files and fix the problem.
+"""
+
+    with project_workspace(state["project_root"]):
+        result = run_tool_agent(
+            llm,
+            system_prompt,
+            user_prompt,
+            project_id=state["project_id"],
+            project_root=state["project_root"],
+            max_steps=25,
+        )
+
+        files = list_files.invoke({})
+
+    files_list = (
+        files.splitlines()
+        if files != "Workspace is empty."
+        else []
+    )
+
+    if result["status"] == "completed":
+        print("\n[DEBUGGING AGENT] Debugging attempt completed.")
+        status = "debugged"
+    elif result["status"] == "iteration_limit_reached":
+        print("\n[DEBUGGING AGENT] Debugging incomplete: iteration limit reached.")
+        status = "debugging_incomplete"
+    else:
+        print("\n[DEBUGGING AGENT] Debugging failed.")
+        status = "debugging_failed"
+
+    return {
+        "debug_attempts": attempt,
+        "files": files_list,
+        "debugging_execution": result,
+        "status": status,
+    }

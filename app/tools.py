@@ -5,7 +5,6 @@ from langchain_core.tools import tool
 
 from pathlib import Path
 import subprocess
-import shlex
 import json
 import os
 import shutil
@@ -16,12 +15,16 @@ import re
 
 ROOT_WORKSPACE = (
     Path(__file__).resolve().parents[1] / "workspace"
-)
+).resolve()
 
 _ACTIVE_PROJECT_ROOT: ContextVar[Path | None] = ContextVar(
     "active_project_root",
     default=None,
 )
+
+
+class WorkspaceSecurityError(PermissionError):
+    """Raised when a tool attempts to access outside its project workspace."""
 
 
 def _validate_project_id(project_id: str) -> str:
@@ -103,7 +106,7 @@ def safe_path(path:str) -> Path:
     try:
         target.relative_to(project_root)
     except ValueError:
-        raise ValueError(
+        raise WorkspaceSecurityError(
             "Access outside the current project workspace is not allowed."
         )
     
@@ -214,40 +217,48 @@ def list_files() -> str:
 
     return "\n".join(sorted(files))
 
-def _validate_command(command: str) -> tuple[bool, str]:
-    try:
-        args = shlex.split(command)
-    except ValueError as exc:
-        return False, f"Invalid command syntax: {exc}"
-
-    return _validate_command_args(args)
+SHELL_OPERATOR_TOKENS = {
+    "&&", "||", "|", ";", ">", ">>", "<", "<<",
+    "2>&1", "1>&2", "2>", "2>>", "1>", "1>>",
+}
 
 
 def _validate_command_args(args: list[str]) -> tuple[bool, str]:
-    if not args:
-        return False, "Empty command."
+    if not isinstance(args, list) or not args:
+        return False, "Command argv must be a non-empty list of strings."
+
+    if any(not isinstance(arg, str) for arg in args):
+        return False, "Every command argument must be a string."
+
+    if any("\x00" in arg for arg in args):
+        return False, "Null bytes are not allowed in command arguments."
+
+    if not args[0].strip():
+        return False, "Command executable cannot be empty."
+
+    executable_token = args[0]
+    executable = Path(executable_token).name
+
+    if executable_token.startswith("/") or "\\" in executable_token:
+        return False, "Use a workspace-relative executable path or executable name."
+    if executable_token == ".." or "../" in executable_token or "/../" in executable_token:
+        return False, "Parent-directory executable paths are not allowed."
 
     blocked_commands = {
-        "sudo",
-        "shutdown",
-        "reboot",
-        "mkfs",
-        "dd",
-        "sh",
-        "bash",
-        "dash",
-        "zsh",
+        "sudo", "shutdown", "reboot", "mkfs", "dd",
+        "sh", "bash", "dash", "zsh",
     }
-
-    executable = Path(args[0]).name
-
     if executable in blocked_commands:
         return False, f"Command is not allowed: {executable}"
 
-    for arg in args:
+    for arg in args[1:]:
+        if arg in SHELL_OPERATOR_TOKENS:
+            return False, (
+                f"Shell operator '{arg}' is not supported. "
+                "Pass one executable and its arguments only; run separate commands separately."
+            )
         if arg.startswith("/"):
-            return False, "Absolute paths are not allowed."
-
+            return False, "Absolute paths are not allowed in command arguments."
         if arg == ".." or "../" in arg or "/../" in arg:
             return False, "Parent-directory paths are not allowed."
 
@@ -383,8 +394,18 @@ def _read_limited(stream, limit: int = MAX_OUTPUT_BYTES) -> str:
 def _execute_sandboxed_command_result(command: list[str], timeout: int) -> dict:
     valid, error = _validate_command_args(command)
     if not valid:
-        message = f"ERROR: {error}"
-        return {"exit_code": None, "stdout": "", "stderr": message, "message": message, "duration": 0.0, "timed_out": False}
+        status = "security_rejection" if (
+            "not allowed" in error or "Absolute paths" in error or "Parent-directory" in error
+        ) else "invalid_command"
+        return {
+            "status": status,
+            "exit_code": None,
+            "stdout": "",
+            "stderr": error,
+            "message": error,
+            "duration": 0.0,
+            "timed_out": False,
+        }
 
     started = time.perf_counter()
 
@@ -417,28 +438,78 @@ def _execute_sandboxed_command_result(command: list[str], timeout: int) -> dict:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     process.kill()
+                    process.wait(timeout=5)
 
             stdout_file.flush()
             stderr_file.flush()
             stdout = _read_limited(stdout_file)
             stderr = _read_limited(stderr_file)
 
-        duration = time.perf_counter() - started
+        duration = round(time.perf_counter() - started, 3)
         if timed_out:
-            message = f"ERROR: Command timed out after {timeout} seconds."
-            return {"exit_code": None, "stdout": stdout, "stderr": stderr, "message": message, "duration": round(duration, 3), "timed_out": True}
+            message = f"Command timed out after {timeout} seconds."
+            return {
+                "status": "timeout",
+                "exit_code": None,
+                "stdout": stdout,
+                "stderr": stderr,
+                "message": message,
+                "duration": duration,
+                "timed_out": True,
+            }
 
-        return {"exit_code": process.returncode, "stdout": stdout, "stderr": stderr, "message": "", "duration": round(duration, 3), "timed_out": False}
+        stderr_lower = stderr.lower()
+        sandbox_startup_failed = any(
+            marker in stderr_lower
+            for marker in (
+                "bwrap: creating new namespace",
+                "bwrap: no permissions to create a namespace",
+                "bwrap: setting up uid map",
+                "bwrap: loopback: failed rtm_newaddr",
+                "bwrap: failed rtm_newaddr",
+            )
+        )
+        if sandbox_startup_failed:
+            status = "sandbox_failure"
+            message = "Bubblewrap could not initialize the sandbox. No host fallback was attempted."
+        else:
+            status = "process_success" if process.returncode == 0 else "process_failure"
+            message = "" if process.returncode == 0 else "Command returned a non-zero exit code."
+        return {
+            "status": status,
+            "exit_code": process.returncode,
+            "stdout": stdout,
+            "stderr": stderr,
+            "message": message,
+            "duration": duration,
+            "timed_out": False,
+        }
 
     except RuntimeError as exc:
-        duration = time.perf_counter() - started
-        message = f"ERROR: {exc}"
-        return {"exit_code": None, "stdout": "", "stderr": message, "message": message, "duration": round(duration, 3), "timed_out": False}
+        duration = round(time.perf_counter() - started, 3)
+        message = f"Sandbox failure: {type(exc).__name__}: {exc}"
+        return {
+            "status": "sandbox_failure",
+            "exit_code": None,
+            "stdout": "",
+            "stderr": message,
+            "message": message,
+            "duration": duration,
+            "timed_out": False,
+        }
 
     except Exception as exc:
-        duration = time.perf_counter() - started
-        message = f"ERROR: {type(exc).__name__}: {exc}"
-        return {"exit_code": None, "stdout": "", "stderr": message, "message": message, "duration": round(duration, 3), "timed_out": False}
+        duration = round(time.perf_counter() - started, 3)
+        message = f"Command execution infrastructure failure: {type(exc).__name__}: {exc}"
+        return {
+            "status": "sandbox_failure",
+            "exit_code": None,
+            "stdout": "",
+            "stderr": message,
+            "message": message,
+            "duration": duration,
+            "timed_out": False,
+        }
 
 
 def _execute_sandboxed_command(command: list[str], timeout: int) -> str:
@@ -466,19 +537,9 @@ def _execute_sandboxed_command(command: list[str], timeout: int) -> str:
 
 
 @tool
-def run_command(command: str) -> str:
-    """Run a command inside the isolated project sandbox."""
-
-    valid, error = _validate_command(command)
-    if not valid:
-        return f"ERROR: {error}"
-
-    try:
-        args = shlex.split(command)
-    except ValueError as exc:
-        return f"ERROR: Invalid command syntax: {exc}"
-
-    return _execute_sandboxed_command(args, timeout=60)
+def run_command(argv: list[str]) -> dict:
+    """Run one executable with an argv list inside the isolated project sandbox."""
+    return _execute_sandboxed_command_result(argv, timeout=60)
 
 
 def _run_command(
@@ -487,157 +548,6 @@ def _run_command(
 ) -> str:
     return _execute_sandboxed_command(command, timeout)
 
-
-
-def _run_tests(workspace: Path) -> str:
-    """Run the existing test adapters against the supplied test copy."""
-
-    files = [
-        path.relative_to(workspace)
-        for path in workspace.rglob("*")
-        if path.is_file()
-    ]
-
-    names = {str(path) for path in files}
-
-    python_files = [name for name in names if name.endswith(".py")]
-    if python_files:
-        has_tests = any(
-            Path(name).name.lower().startswith("test_")
-            or Path(name).name.lower().endswith("_test.py")
-            for name in names
-        )
-        if has_tests:
-            return _run_command_result(["python", "-m", "pytest", "-q"], "Python", timeout=120)
-
-        syntax_result = _run_command_result(["python", "-m", "compileall", "-q", "."], "Python", timeout=60)
-        if syntax_result["status"] != "passed":
-            return syntax_result
-
-        return _test_result(
-            "not_available", "Python", None,
-            stdout=syntax_result["stdout"],
-            stderr=syntax_result["stderr"],
-            message="Python syntax check passed, but no functional test files were found.",
-            duration=syntax_result["duration"],
-        )
-
-    cpp_files = [name for name in names if name.endswith(".cpp")]
-    if cpp_files:
-        return _native_compile_and_run(["g++", *cpp_files, "-o", "program"], "C++", ["./program"], timeout=30)
-
-    c_files = [name for name in names if name.endswith(".c")]
-    if c_files:
-        return _native_compile_and_run(["gcc", *c_files, "-o", "program"], "C", ["./program"], timeout=30)
-
-    java_files = [name for name in names if name.endswith(".java")]
-    if java_files:
-        compile_result = _run_command_result(["javac", "-d", ".", *java_files], "Java", timeout=60)
-
-        if compile_result["status"] != "passed":
-            if compile_result["status"] == "not_available":
-                compile_result["stage"] = "runtime"
-                compile_result["compile_exit_code"] = compile_result["exit_code"]
-                return compile_result
-
-            compile_result["message"] = "Java compilation failed."
-            compile_result["stage"] = "compile"
-            compile_result["compile_exit_code"] = compile_result["exit_code"]
-            return compile_result
-
-        main_class = _find_java_main_class(workspace)
-        if main_class is None:
-            return _test_result(
-                "not_available", "Java", 0,
-                stdout=compile_result["stdout"],
-                stderr=compile_result["stderr"],
-                message="Java compiled, but no executable main entry point was identified.",
-                duration=compile_result["duration"],
-                stage="entry_point",
-                compile_exit_code=compile_result["exit_code"],
-                runtime_exit_code=None,
-            )
-
-        runtime_check = _run_command_result(["java", "-version"], "Java", timeout=30)
-        if runtime_check["status"] != "passed":
-            return _test_result(
-                "not_available", "Java", None,
-                stdout="\n".join(part for part in (compile_result["stdout"], runtime_check["stdout"]) if part),
-                stderr="\n".join(part for part in (compile_result["stderr"], runtime_check["stderr"]) if part),
-                message="Java compiled, but the Java runtime is unavailable or could not start.",
-                duration=compile_result["duration"] + runtime_check["duration"],
-                stage="runtime",
-                compile_exit_code=compile_result["exit_code"],
-                runtime_exit_code=runtime_check["exit_code"],
-            )
-
-        runtime_result = _run_command_result(["java", "-cp", ".", main_class], "Java", timeout=30)
-        runtime_exit = runtime_result["exit_code"]
-
-        stdout = "\n".join(part for part in (compile_result["stdout"], runtime_result["stdout"]) if part)
-        stderr = "\n".join(part for part in (compile_result["stderr"], runtime_result["stderr"]) if part)
-
-        if runtime_result["status"] == "passed":
-            status = "passed"
-            message = f"Java compilation and runtime execution passed ({main_class})."
-        elif runtime_result.get("timed_out"):
-            status = "failed"
-            message = f"Java compiled, but runtime execution timed out ({main_class})."
-        else:
-            status = "failed"
-            message = f"Java compiled, but runtime execution failed ({main_class})."
-
-        return _test_result(
-            status, "Java", runtime_exit,
-            stdout=stdout,
-            stderr=stderr,
-            message=message,
-            duration=round(compile_result["duration"] + runtime_check["duration"] + runtime_result["duration"], 3),
-            stage="runtime",
-            compile_exit_code=compile_result["exit_code"],
-            runtime_exit_code=runtime_exit,
-            main_class=main_class,
-        )
-
-
-    html_files = [name for name in names if name.endswith(".html")]
-    if html_files:
-        started = time.perf_counter()
-        try:
-            from playwright.sync_api import sync_playwright
-
-            with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(headless=True)
-                errors = []
-
-                for html_file in html_files:
-                    page = browser.new_page()
-                    page.on("console", lambda message: errors.append(f"Console error: {message.text}") if message.type == "error" else None)
-                    page.on("pageerror", lambda error: errors.append(f"JavaScript error: {error}"))
-
-                    html_path = workspace / html_file
-                    page.goto(html_path.as_uri(), wait_until="load")
-                    if not page.locator("body").is_visible():
-                        errors.append(f"Body is not visible: {html_file}")
-                    page.close()
-
-                browser.close()
-
-            duration = time.perf_counter() - started
-            if errors:
-                return _test_result("failed", "HTML", 1, stderr="\n".join(errors), message="Playwright HTML validation failed.", duration=duration)
-
-            return _test_result(
-                "passed", "HTML", 0,
-                stdout=(f"HTML files checked: {len(html_files)}\nBrowser loaded successfully.\nNo JavaScript errors detected."),
-                message="Playwright HTML validation passed.",
-                duration=duration,
-            )
-        except Exception as exc:
-            duration = time.perf_counter() - started
-            return _test_result("failed", "HTML", 1, stderr=f"{type(exc).__name__}: {exc}", message="Playwright HTML validation failed.", duration=duration)
-
-    return _test_result("not_available", "Unknown", None, message="No supported automatic test adapter found.")
 
 
 def _test_result(status: str, adapter: str, exit_code, stdout: str = "", stderr: str = "", message: str = "", duration: float = 0.0, **extra) -> dict:
@@ -658,6 +568,19 @@ def _run_command_result(command: list[str], adapter: str, timeout: int = 60) -> 
     execution = _execute_sandboxed_command_result(command, timeout)
     exit_code = execution["exit_code"]
 
+    if execution.get("status") == "sandbox_failure":
+        return _test_result(
+            "not_available", adapter, None,
+            stdout=execution["stdout"],
+            stderr=execution["stderr"],
+            message=(
+                "Sandbox unavailable: Bubblewrap could not initialize. "
+                "Check Ubuntu AppArmor/user-namespace permissions; no host fallback was attempted."
+            ),
+            duration=execution["duration"],
+            execution_status="sandbox_failure",
+        )
+
     if execution["timed_out"]:
         return _test_result("failed", adapter, None, stdout=execution["stdout"], stderr=execution["stderr"], message=execution["message"], duration=execution["duration"], timed_out=True)
 
@@ -665,7 +588,7 @@ def _run_command_result(command: list[str], adapter: str, timeout: int = 60) -> 
         return _test_result("not_available", adapter, None, stdout=execution["stdout"], stderr=execution["stderr"], message="Java compiler or runtime is unavailable in the sandbox.", duration=execution["duration"])
 
     if exit_code is None:
-        return _test_result("failed", adapter, None, stdout=execution["stdout"], stderr=execution["stderr"], message=execution["message"] or "Command execution failed.", duration=execution["duration"])
+        return _test_result("failed", adapter, None, stdout=execution["stdout"], stderr=execution["stderr"], message=execution["message"] or "Command execution failed.", duration=execution["duration"], execution_status=execution.get("status"))
 
     status = "passed" if exit_code == 0 else "failed"
     message = f"{adapter} test passed." if status == "passed" else f"{adapter} test failed."
@@ -687,9 +610,16 @@ def _format_test_output(result: dict) -> str:
 
 
 def _native_compile_and_run(compile_command: list[str], adapter: str, runtime_command: list[str], timeout: int = 30) -> dict:
+    if not shutil.which(Path(compile_command[0]).name):
+        return _test_result(
+            "not_available", adapter, None,
+            message=f"Required compiler '{compile_command[0]}' is not installed on the host."
+        )
     compile_result = _run_command_result(compile_command, adapter, timeout=60)
 
     if compile_result["status"] != "passed":
+        if compile_result["status"] == "not_available":
+            return compile_result
         compile_result["message"] = f"{adapter} compilation failed."
         compile_result["stage"] = "compile"
         compile_result["compile_exit_code"] = compile_result["exit_code"]
@@ -760,60 +690,81 @@ def _find_java_main_class(workspace: Path) -> str | None:
 
 
 def _run_structured_tests(workspace: Path) -> dict:
+    """Run one applicable test adapter in a disposable project workspace."""
     package_json = workspace / "package.json"
+    node_unavailable = None
+
     if package_json.exists():
         try:
             package = json.loads(package_json.read_text(encoding="utf-8"))
         except Exception as exc:
-            return _test_result("failed", "Node.js", None, stderr=f"{type(exc).__name__}: {exc}", message="Invalid package.json.")
+            return _test_result(
+                "failed", "Node.js", None,
+                stderr=f"{type(exc).__name__}: {exc}",
+                message="Invalid package.json.",
+            )
 
         scripts = package.get("scripts", {})
-
-        if not (workspace / "node_modules").exists():
-            install_result = _run_command_result(
-                ["npm", "ci", "--no-fund", "--no-audit"]
-                if (workspace / "package-lock.json").exists()
-                else ["npm", "install", "--no-fund", "--no-audit"],
-                "Node.js",
-                timeout=180,
+        if not isinstance(scripts, dict):
+            return _test_result(
+                "failed", "Node.js", None,
+                message="package.json field 'scripts' must be an object.",
             )
-            if install_result["status"] != "passed":
-                install_result["message"] = "npm dependency installation failed."
-                return install_result
 
         test_script = str(scripts.get("test", "")).strip()
         has_real_test = bool(test_script) and "no test specified" not in test_script.lower()
 
         if not has_real_test:
-            return _test_result("not_available", "Node.js", None, message="Node.js project has no real test script.")
+            node_unavailable = _test_result(
+                "not_available", "Node.js", None,
+                message="Node.js project has no real test script.",
+            )
+        elif not shutil.which("node") or not shutil.which("npm"):
+            node_unavailable = _test_result(
+                "not_available", "Node.js", None,
+                message="Node.js and npm must be installed on the host to run this project's tests.",
+            )
+        elif not (workspace / "node_modules").is_dir() or (workspace / "node_modules").is_symlink():
+            node_unavailable = _test_result(
+                "not_available", "Node.js", None,
+                message=(
+                    "Node.js dependencies are not present as a local node_modules directory. "
+                    "Automatic npm installation is disabled because command execution has no network access."
+                ),
+            )
+        else:
+            test_result = _run_command_result(["npm", "test"], "Node.js", timeout=180)
+            if test_result["status"] != "passed":
+                if test_result["status"] != "not_available":
+                    test_result["message"] = "npm test failed."
+                return test_result
 
-        test_result = _run_command_result(["npm", "test"], "Node.js", timeout=180)
-        if test_result["status"] != "passed":
-            test_result["message"] = "npm test failed."
-            return test_result
-
-        if "build" in scripts:
-            build_result = _run_command_result(["npm", "run", "build"], "Node.js", timeout=180)
-            combined_stdout = "\n".join(part for part in (test_result["stdout"], build_result["stdout"]) if part)
-            combined_stderr = "\n".join(part for part in (test_result["stderr"], build_result["stderr"]) if part)
-
-            if build_result["status"] != "passed":
+            if "build" in scripts:
+                build_result = _run_command_result(["npm", "run", "build"], "Node.js", timeout=180)
+                combined_stdout = "\n".join(
+                    part for part in (test_result["stdout"], build_result["stdout"]) if part
+                )
+                combined_stderr = "\n".join(
+                    part for part in (test_result["stderr"], build_result["stderr"]) if part
+                )
+                if build_result["status"] != "passed":
+                    if build_result["status"] == "not_available":
+                        return build_result
+                    return _test_result(
+                        "failed", "Node.js", build_result["exit_code"],
+                        stdout=combined_stdout,
+                        stderr=combined_stderr,
+                        message="npm test passed, but npm build failed.",
+                    )
                 return _test_result(
-                    "failed", "Node.js", build_result["exit_code"],
+                    "passed", "Node.js", build_result["exit_code"],
                     stdout=combined_stdout,
                     stderr=combined_stderr,
-                    message="npm test passed, but npm build failed.",
+                    message="npm test and npm build passed.",
                 )
 
-            return _test_result(
-                "passed", "Node.js", build_result["exit_code"],
-                stdout=combined_stdout,
-                stderr=combined_stderr,
-                message="npm test and npm build passed.",
-            )
-
-        test_result["message"] = "npm test passed."
-        return test_result
+            test_result["message"] = "npm test passed."
+            return test_result
 
     files = [path.relative_to(workspace) for path in workspace.rglob("*") if path.is_file()]
     names = {str(path) for path in files}
@@ -826,12 +777,52 @@ def _run_structured_tests(workspace: Path) -> dict:
             for name in names
         )
         if has_tests:
+            pytest_check = _run_command_result(
+                ["python", "-c", "import pytest"], "Python", timeout=30
+            )
+            if pytest_check["status"] != "passed":
+                if pytest_check.get("execution_status") == "sandbox_failure":
+                    return pytest_check
+
+                # Fall back to Python's standard-library unittest runner. This
+                # avoids unnecessary package installation and works offline.
+                unittest_result = _run_command_result(
+                    ["python", "-m", "unittest", "discover", "-q"],
+                    "Python",
+                    timeout=120,
+                )
+                unittest_output = "\n".join(
+                    part for part in (unittest_result.get("stdout", ""), unittest_result.get("stderr", "")) if part
+                )
+                match = re.search(r"Ran\s+(\d+)\s+tests?", unittest_output)
+
+                if unittest_result["status"] == "passed" and match and int(match.group(1)) > 0:
+                    unittest_result["message"] = f"Python unittest tests passed ({match.group(1)} tests)."
+                    unittest_result["adapter"] = "Python unittest"
+                    return unittest_result
+
+                if unittest_result["status"] == "failed":
+                    unittest_result["message"] = "Python unittest tests failed."
+                    return unittest_result
+
+                return _test_result(
+                    "not_available", "Python", None,
+                    stdout=unittest_result.get("stdout", ""),
+                    stderr=unittest_output or pytest_check.get("stderr", ""),
+                    message=(
+                        "pytest is unavailable and unittest discovery found no runnable tests. "
+                        "No packages were installed automatically."
+                    ),
+                    duration=pytest_check.get("duration", 0.0) + unittest_result.get("duration", 0.0),
+                )
+
             return _run_command_result(["python", "-m", "pytest", "-q"], "Python", timeout=120)
 
-        syntax_result = _run_command_result(["python", "-m", "compileall", "-q", "."], "Python", timeout=60)
+        syntax_result = _run_command_result(
+            ["python", "-m", "compileall", "-q", "."], "Python", timeout=60
+        )
         if syntax_result["status"] != "passed":
             return syntax_result
-
         return _test_result(
             "not_available", "Python", None,
             stdout=syntax_result["stdout"],
@@ -842,22 +833,30 @@ def _run_structured_tests(workspace: Path) -> dict:
 
     cpp_files = [name for name in names if name.endswith(".cpp")]
     if cpp_files:
-        return _native_compile_and_run(["g++", *cpp_files, "-o", "program"], "C++", ["./program"], timeout=30)
+        return _native_compile_and_run(
+            ["g++", *cpp_files, "-o", "program"], "C++", ["./program"], timeout=30
+        )
 
     c_files = [name for name in names if name.endswith(".c")]
     if c_files:
-        return _native_compile_and_run(["gcc", *c_files, "-o", "program"], "C", ["./program"], timeout=30)
+        return _native_compile_and_run(
+            ["gcc", *c_files, "-o", "program"], "C", ["./program"], timeout=30
+        )
 
     java_files = [name for name in names if name.endswith(".java")]
     if java_files:
-        compile_result = _run_command_result(["javac", "-d", ".", *java_files], "Java", timeout=60)
+        if not shutil.which("javac") or not shutil.which("java"):
+            return _test_result(
+                "not_available", "Java", None,
+                message="Java compiler and runtime must be installed on the host.",
+            )
 
+        compile_result = _run_command_result(["javac", "-d", ".", *java_files], "Java", timeout=60)
         if compile_result["status"] != "passed":
             if compile_result["status"] == "not_available":
                 compile_result["stage"] = "runtime"
                 compile_result["compile_exit_code"] = compile_result["exit_code"]
                 return compile_result
-
             compile_result["message"] = "Java compilation failed."
             compile_result["stage"] = "compile"
             compile_result["compile_exit_code"] = compile_result["exit_code"]
@@ -890,11 +889,8 @@ def _run_structured_tests(workspace: Path) -> dict:
             )
 
         runtime_result = _run_command_result(["java", "-cp", ".", main_class], "Java", timeout=30)
-        runtime_exit = runtime_result["exit_code"]
-
         stdout = "\n".join(part for part in (compile_result["stdout"], runtime_result["stdout"]) if part)
         stderr = "\n".join(part for part in (compile_result["stderr"], runtime_result["stderr"]) if part)
-
         if runtime_result["status"] == "passed":
             status = "passed"
             message = f"Java compilation and runtime execution passed ({main_class})."
@@ -906,54 +902,30 @@ def _run_structured_tests(workspace: Path) -> dict:
             message = f"Java compiled, but runtime execution failed ({main_class})."
 
         return _test_result(
-            status, "Java", runtime_exit,
+            status, "Java", runtime_result["exit_code"],
             stdout=stdout,
             stderr=stderr,
             message=message,
             duration=round(compile_result["duration"] + runtime_check["duration"] + runtime_result["duration"], 3),
             stage="runtime",
             compile_exit_code=compile_result["exit_code"],
-            runtime_exit_code=runtime_exit,
+            runtime_exit_code=runtime_result["exit_code"],
             main_class=main_class,
         )
 
-
     html_files = [name for name in names if name.endswith(".html")]
     if html_files:
-        started = time.perf_counter()
-        try:
-            from playwright.sync_api import sync_playwright
+        return _test_result(
+            "not_available", "HTML", None,
+            message=(
+                f"Found {len(html_files)} HTML file(s), but browser-based functional testing is disabled. "
+                "The current Playwright adapter launches a browser outside Bubblewrap; generated pages "
+                "must not be executed on the host until browser isolation is implemented."
+            ),
+        )
 
-            with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(headless=True)
-                errors = []
-
-                for html_file in html_files:
-                    page = browser.new_page()
-                    page.on("console", lambda message: errors.append(f"Console error: {message.text}") if message.type == "error" else None)
-                    page.on("pageerror", lambda error: errors.append(f"JavaScript error: {error}"))
-
-                    html_path = workspace / html_file
-                    page.goto(html_path.as_uri(), wait_until="load")
-                    if not page.locator("body").is_visible():
-                        errors.append(f"Body is not visible: {html_file}")
-                    page.close()
-
-                browser.close()
-
-            duration = time.perf_counter() - started
-            if errors:
-                return _test_result("failed", "HTML", 1, stderr="\n".join(errors), message="Playwright HTML validation failed.", duration=duration)
-
-            return _test_result(
-                "passed", "HTML", 0,
-                stdout=(f"HTML files checked: {len(html_files)}\nBrowser loaded successfully.\nNo JavaScript errors detected."),
-                message="Playwright HTML validation passed.",
-                duration=duration,
-            )
-        except Exception as exc:
-            duration = time.perf_counter() - started
-            return _test_result("failed", "HTML", 1, stderr=f"{type(exc).__name__}: {exc}", message="Playwright HTML validation failed.", duration=duration)
+    if node_unavailable is not None:
+        return node_unavailable
 
     return _test_result("not_available", "Unknown", None, message="No supported automatic test adapter found.")
 
@@ -968,7 +940,6 @@ def run_tests() -> dict:
     original_workspace = get_current_workspace()
 
     ignored_names = {
-        "node_modules",
         "venv",
         ".venv",
         "__pycache__",
